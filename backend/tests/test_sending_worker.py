@@ -716,8 +716,13 @@ async def test_quota_defer_and_fallback_errors_do_not_escape_run_once():
 
     assert result["items"][0]["provider_status"] == "failed"
     assert result["items"][0]["status"] == "quota_defer_fallback_failed"
+    assert result["items"][0]["decision"] == "isolate"
+    assert result["items"][0]["error_class"] == "internal_finalize"
     assert any(record["event"] == "quota_defer_fallback_failed" for record in logs)
-    assert any(record["event"] == "send_rejected" for record in logs)
+    rejected = [record for record in logs if record["event"] == "send_rejected"]
+    assert len(rejected) == 1
+    assert rejected[0]["decision"] == "isolate"
+    assert rejected[0]["error_class"] == "internal_finalize"
 
 
 @pytest.mark.asyncio

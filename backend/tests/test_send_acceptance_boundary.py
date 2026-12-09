@@ -506,3 +506,177 @@ def test_repair_summary_does_not_treat_retries_as_provider_accepts():
     dumped = json.dumps(correlated)
     assert raw_id not in dumped
     assert 107 in correlated["groups"][0]["receipt_id_lengths"]
+
+
+@pytest.mark.asyncio
+async def test_non_quota_30877_does_not_pause_domain_and_next_email_sends():
+    """真实 HTTP 400 + 30877 非余额拒发只走单封重试，同域下一封继续发送，日志脱敏且含定型子码。"""
+    responses = [
+        httpx.Response(
+            400,
+            json={
+                "code": 30877,
+                "message": (
+                    "mail failed to send. 550 "
+                    "{'code':-9,'message':'user@sanmina.com rejected by policy'}"
+                ),
+            },
+        ),
+        httpx.Response(200, json={"email_ids": [_long_id(107)]}),
+    ]
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return responses.pop(0)
+
+    clock = _Clock()
+    service = _Service(
+        items=[
+            _claimed_item("domain-a")
+            | {"email_id": "email-poison", "enrollment_id": "enroll-poison"}
+        ]
+    )
+    logs: list[dict] = []
+    worker = SendingWorker(
+        service=service,
+        provider=EngageLabClient(settings=_settings(), transport=httpx.MockTransport(handler)),
+        clock=clock,
+        sleep=AsyncMock(),
+        random_between=lambda low, high: 0,
+        log_sink=logs.append,
+    )
+
+    first = await worker.run_once(_Engine(), service_instance="worker-1")
+    assert first["items"][0]["status"] == "retry_scheduled"
+    assert first["items"][0]["provider_status"] == "failed"
+    assert first["items"][0]["decision"] == "retry"
+    assert first["items"][0]["provider_code"] == 30877
+    assert first["items"][0]["smtp_status"] == 550
+    assert first["items"][0]["provider_sub_code"] == -9
+    assert first["items"][0]["match_rule"] == "code_30877_non_quota"
+    assert "domain-a" not in worker.domain_quota_paused
+    assert service.deferred_payloads == []
+    assert len(service.failed_payloads) == 1
+    assert service.failed_payloads[0]["is_permanent"] is False
+    assert service.failed_payloads[0]["error_category"] is None
+
+    service.items = [
+        _claimed_item("domain-a") | {"email_id": "email-next", "enrollment_id": "enroll-next"}
+    ]
+    second = await worker.run_once(_Engine(), service_instance="worker-1")
+    assert second["items"][0]["provider_status"] == "sent"
+    assert len(service.sent_payloads) == 1
+
+    dumped = json.dumps({"first": first, "logs": logs}, default=str)
+    assert "sanmina.com" not in dumped
+    assert "rejected by policy" not in dumped
+    rejected_logs = [entry for entry in logs if entry.get("event") == "send_rejected"]
+    assert len(rejected_logs) == 1
+    assert rejected_logs[0]["smtp_status"] == 550
+    assert rejected_logs[0]["provider_sub_code"] == -9
+    assert rejected_logs[0]["match_rule"] == "code_30877_non_quota"
+
+
+@pytest.mark.asyncio
+async def test_real_balance_30877_still_opens_quota_circuit_and_logs_subcode():
+    """真实 HTTP 400 + 30877 + 余额不足仍触发域名熔断与 defer，并记录定型子码。"""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            400,
+            json={
+                "code": 30877,
+                "message": (
+                    "mail failed to send. 552 "
+                    "{'code':-7,'message':"
+                    "'your account balance is not enough,please recharge soon'}"
+                ),
+            },
+        )
+
+    clock = _Clock()
+    service = _Service(
+        items=[
+            _claimed_item("domain-a")
+            | {"email_id": "email-balance", "enrollment_id": "enroll-balance"}
+        ]
+    )
+    logs: list[dict] = []
+    worker = SendingWorker(
+        service=service,
+        provider=EngageLabClient(settings=_settings(), transport=httpx.MockTransport(handler)),
+        clock=clock,
+        sleep=AsyncMock(),
+        random_between=lambda low, high: 0,
+        log_sink=logs.append,
+    )
+
+    result = await worker.run_once(_Engine(), service_instance="worker-1")
+    assert result["items"][0]["provider_status"] == "quota_deferred"
+    assert result["items"][0]["smtp_status"] == 552
+    assert result["items"][0]["provider_sub_code"] == -7
+    assert result["items"][0]["match_rule"] == "code_30877_balance_phrase"
+    assert "domain-a" in worker.domain_quota_paused
+    assert len(service.deferred_payloads) == 1
+    open_logs = [entry for entry in logs if entry.get("event") == "quota_circuit_open"]
+    assert len(open_logs) == 1
+    assert open_logs[0]["smtp_status"] == 552
+    assert open_logs[0]["provider_sub_code"] == -7
+    assert open_logs[0]["match_rule"] == "code_30877_balance_phrase"
+
+
+@pytest.mark.asyncio
+async def test_http_429_with_30877_and_balance_phrase_retries_twice_then_escalates():
+    """HTTP 429 即使携带 30877 和余额文案，前两次按 http_429 重试，第三次升级为限流熔断。"""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            429,
+            json={
+                "code": 30877,
+                "message": (
+                    "mail failed to send. 552 "
+                    "{'code':-7,'message':'your account balance is not enough'}"
+                ),
+            },
+        )
+
+    clock = _Clock()
+    service = _Service()
+    logs: list[dict] = []
+    worker = SendingWorker(
+        service=service,
+        provider=EngageLabClient(settings=_settings(), transport=httpx.MockTransport(handler)),
+        clock=clock,
+        sleep=AsyncMock(),
+        random_between=lambda low, high: 0,
+        log_sink=logs.append,
+    )
+
+    for idx in range(2):
+        service.items = [
+            _claimed_item("domain-a")
+            | {"email_id": f"email-429-{idx}", "enrollment_id": f"enroll-429-{idx}"}
+        ]
+        res = await worker.run_once(_Engine(), service_instance="worker-1")
+        assert res["items"][0]["status"] == "retry_scheduled"
+        assert res["items"][0]["provider_status"] == "failed"
+        assert res["items"][0]["decision"] == "retry"
+        assert res["items"][0]["match_rule"] == "http_429"
+        assert "domain-a" not in worker.domain_quota_paused
+        clock.advance(60)
+
+    service.items = [
+        _claimed_item("domain-a")
+        | {"email_id": "email-429-2", "enrollment_id": "enroll-429-2"}
+    ]
+    third = await worker.run_once(_Engine(), service_instance="worker-1")
+    assert third["items"][0]["provider_status"] == "quota_deferred"
+    assert third["items"][0]["decision"] == "defer_quota"
+    assert third["items"][0]["match_rule"] == "rate_limit_escalated"
+    assert "domain-a" in worker.domain_quota_paused
+
+    rejected_rules = [e["match_rule"] for e in logs if e.get("event") == "send_rejected"]
+    assert rejected_rules == ["http_429", "http_429"]
+    open_logs = [e for e in logs if e.get("event") == "quota_circuit_open"]
+    assert len(open_logs) == 1
+    assert open_logs[0]["match_rule"] == "rate_limit_escalated"

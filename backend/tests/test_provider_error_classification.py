@@ -31,6 +31,83 @@ def test_quota_error_matches_production_engagelab_signature():
     assert result["error_type"] == "quota"
     assert result["error_category"] == "quota"
     assert result["decision"] == "defer_quota"
+    assert result["smtp_status"] == 552
+    assert result["provider_sub_code"] == -7
+    assert result["match_rule"] == "code_30877_balance_phrase"
+
+
+@pytest.mark.parametrize(
+    ("detail", "expected_smtp", "expected_sub"),
+    [
+        ("mail failed to send. 550 {'code':-9,'message':'recipient blocked'}", 550, -9),
+        ("mail failed to send. 554 {'code':12,'message':'policy rejected'}", 554, 12),
+        ("", None, None),
+        ("generic send rejected without nested dict", None, None),
+    ],
+)
+def test_code_30877_without_balance_phrase_is_temporary_not_quota(
+    detail: str, expected_smtp: int | None, expected_sub: int | None
+):
+    """裸 30877 或非余额拒发不得误判成配额熔断整域。"""
+    result = classify_send_error(_error(400, detail, provider_code=30877))
+
+    assert result["is_permanent"] is False
+    assert result["error_type"] == "temporary"
+    assert result["error_category"] is None
+    assert result["decision"] == "retry"
+    assert result["match_rule"] == "code_30877_non_quota"
+    assert result["smtp_status"] == expected_smtp
+    assert result["provider_sub_code"] == expected_sub
+
+
+def test_http_429_takes_precedence_over_quota_phrase():
+    """HTTP 429 即使响应文本与余额/30877 重叠，也优先按限流处理。"""
+    result = classify_send_error(
+        _error(429, "your account balance is not enough", provider_code=30877)
+    )
+
+    assert result["is_permanent"] is False
+    assert result["error_type"] == "rate_limit"
+    assert result["error_category"] is None
+    assert result["decision"] == "retry"
+    assert result["match_rule"] == "http_429"
+
+
+def test_http_5xx_with_code_30877_and_balance_phrase_does_not_open_quota():
+    """5xx 即使带 30877 和余额文案也不得触发配额熔断。"""
+    result = classify_send_error(
+        _error(500, "your account balance is not enough", provider_code=30877)
+    )
+
+    assert result["is_permanent"] is False
+    assert result["error_type"] == "temporary"
+    assert result["error_category"] is None
+    assert result["decision"] == "retry"
+
+
+@pytest.mark.parametrize(
+    ("detail", "expected_smtp", "expected_sub"),
+    [
+        ("error 550 for user 12345 without mail prefix", None, None),
+        ('From rejected. {"code":123456}', None, None),
+        ('mail failed to send. 550 {"code":-7.5,"message":"rejected"}', 550, None),
+        ("mail failed to send. 550 {'code\":-7}", 550, None),
+        ("mail failed to send. 5５0 {'code':-7}", None, None),
+        (
+            'mail failed to send. 550 {"message":"remote diagnostics {\\"code\\":12345}"}',
+            550,
+            None,
+        ),
+    ],
+)
+def test_structured_code_extraction_ignores_unrelated_numbers(
+    detail: str, expected_smtp: int | None, expected_sub: int | None
+):
+    """不从普通正文、非锚定对象、小数或嵌套诊断文本中误抓子码。"""
+    result = classify_send_error(_error(400, detail, provider_code=30877))
+
+    assert result["smtp_status"] == expected_smtp
+    assert result["provider_sub_code"] == expected_sub
 
 
 def test_verified_balance_phrase_is_quota_but_broad_quota_words_are_not():
