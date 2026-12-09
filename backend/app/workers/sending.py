@@ -35,6 +35,9 @@ _SAFE_LOG_KEYS = frozenset(
         "phase",
         "http_status",
         "provider_code",
+        "smtp_status",
+        "provider_sub_code",
+        "match_rule",
         "error_class",
         "decision",
         "resume_at",
@@ -63,6 +66,9 @@ _PUBLIC_ITEM_KEYS = frozenset(
         "decision",
         "provider_code",
         "http_status",
+        "smtp_status",
+        "provider_sub_code",
+        "match_rule",
         "message_id_length",
     }
 )
@@ -601,6 +607,11 @@ class SendingWorker:
                     phase="uncertain",
                     error_class="internal_finalize",
                     decision="isolate",
+                    http_status=exc.http_status if exc else None,
+                    provider_code=exc.provider_code if exc else None,
+                    smtp_status=exc.smtp_status if exc else None,
+                    provider_sub_code=exc.provider_sub_code if exc else None,
+                    match_rule="outcome_uncertain",
                     elapsed_ms=self._elapsed_ms(started_at),
                 )
             )
@@ -613,6 +624,9 @@ class SendingWorker:
                 decision="isolate",
                 http_status=exc.http_status if exc else None,
                 provider_code=exc.provider_code if exc else None,
+                smtp_status=exc.smtp_status if exc else None,
+                provider_sub_code=exc.provider_sub_code if exc else None,
+                match_rule="outcome_uncertain",
                 elapsed_ms=self._elapsed_ms(started_at),
             )
         )
@@ -624,6 +638,9 @@ class SendingWorker:
             decision="isolate",
             http_status=exc.http_status if exc else None,
             provider_code=exc.provider_code if exc else None,
+            smtp_status=exc.smtp_status if exc else None,
+            provider_sub_code=exc.provider_sub_code if exc else None,
+            match_rule="outcome_uncertain",
         )
 
     async def _handle_provider_rejection(
@@ -641,6 +658,7 @@ class SendingWorker:
                 "error_category": "quota",
                 "error_class": "rate_limit",
                 "decision": "defer_quota",
+                "match_rule": "rate_limit_escalated",
             }
         if classification["error_type"] == "quota":
             if self.enrollment_quota_defer_counts.get(item["enrollment_id"], 0) < 3:
@@ -661,18 +679,29 @@ class SendingWorker:
                         decision="defer_quota",
                         provider_code=classification["provider_code"],
                         http_status=classification["http_status"],
+                        smtp_status=classification.get("smtp_status"),
+                        provider_sub_code=classification.get("provider_sub_code"),
+                        match_rule=classification.get("match_rule"),
                     )
                 if result.get("status") == "failed":
                     self.enrollment_quota_defer_counts.pop(item["enrollment_id"], None)
+                fallback_failed = result.get("status") == "quota_defer_fallback_failed"
+                fallback_error_class = (
+                    "internal_finalize" if fallback_failed else classification["error_class"]
+                )
+                fallback_decision = "isolate" if fallback_failed else "retry"
                 self._log(
                     self._safe_context(
                         item,
                         event="send_rejected",
                         phase="quota_fallback",
-                        error_class=classification["error_class"],
-                        decision="retry",
+                        error_class=fallback_error_class,
+                        decision=fallback_decision,
                         provider_code=classification["provider_code"],
                         http_status=classification["http_status"],
+                        smtp_status=classification.get("smtp_status"),
+                        provider_sub_code=classification.get("provider_sub_code"),
+                        match_rule=classification.get("match_rule"),
                         attempt=result.get("send_attempt_count"),
                         elapsed_ms=self._elapsed_ms(started_at),
                     )
@@ -680,10 +709,13 @@ class SendingWorker:
                 return self._public_item(
                     result,
                     provider_status="failed",
-                    error_class=classification["error_class"],
-                    decision="retry",
+                    error_class=fallback_error_class,
+                    decision=fallback_decision,
                     provider_code=classification["provider_code"],
                     http_status=classification["http_status"],
+                    smtp_status=classification.get("smtp_status"),
+                    provider_sub_code=classification.get("provider_sub_code"),
+                    match_rule=classification.get("match_rule"),
                 )
             self.enrollment_quota_defer_counts.pop(item["enrollment_id"], None)
             classification = {
@@ -717,6 +749,9 @@ class SendingWorker:
                     decision="isolate",
                     http_status=classification["http_status"],
                     provider_code=classification["provider_code"],
+                    smtp_status=classification.get("smtp_status"),
+                    provider_sub_code=classification.get("provider_sub_code"),
+                    match_rule=classification.get("match_rule"),
                     elapsed_ms=self._elapsed_ms(started_at),
                 )
             )
@@ -728,6 +763,9 @@ class SendingWorker:
                 decision="isolate",
                 http_status=classification["http_status"],
                 provider_code=classification["provider_code"],
+                smtp_status=classification.get("smtp_status"),
+                provider_sub_code=classification.get("provider_sub_code"),
+                match_rule=classification.get("match_rule"),
             )
         if classification["is_permanent"] or result.get("status") == "failed":
             self.enrollment_quota_defer_counts.pop(item["enrollment_id"], None)
@@ -740,6 +778,9 @@ class SendingWorker:
                 decision=classification["decision"],
                 provider_code=classification["provider_code"],
                 http_status=classification["http_status"],
+                smtp_status=classification.get("smtp_status"),
+                provider_sub_code=classification.get("provider_sub_code"),
+                match_rule=classification.get("match_rule"),
                 attempt=result.get("send_attempt_count"),
                 elapsed_ms=self._elapsed_ms(started_at),
             )
@@ -751,6 +792,9 @@ class SendingWorker:
             decision=classification["decision"],
             provider_code=classification["provider_code"],
             http_status=classification["http_status"],
+            smtp_status=classification.get("smtp_status"),
+            provider_sub_code=classification.get("provider_sub_code"),
+            match_rule=classification.get("match_rule"),
         )
 
     def _provider_payload(self, item: dict) -> dict:
@@ -821,6 +865,9 @@ class SendingWorker:
                     decision="retry",
                     provider_code=classification["provider_code"],
                     http_status=classification["http_status"],
+                    smtp_status=classification.get("smtp_status"),
+                    provider_sub_code=classification.get("provider_sub_code"),
+                    match_rule=classification.get("match_rule"),
                 )
             )
             try:
@@ -847,6 +894,9 @@ class SendingWorker:
                         decision="isolate",
                         provider_code=classification["provider_code"],
                         http_status=classification["http_status"],
+                        smtp_status=classification.get("smtp_status"),
+                        provider_sub_code=classification.get("provider_sub_code"),
+                        match_rule=classification.get("match_rule"),
                     )
                 )
                 return {
@@ -875,6 +925,9 @@ class SendingWorker:
                 decision="defer_quota",
                 provider_code=classification["provider_code"],
                 http_status=classification["http_status"],
+                smtp_status=classification.get("smtp_status"),
+                provider_sub_code=classification.get("provider_sub_code"),
+                match_rule=classification.get("match_rule"),
                 paused_until=paused_until,
                 resume_at=paused_until,
             )

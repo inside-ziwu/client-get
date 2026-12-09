@@ -1,5 +1,6 @@
 import base64
 import json
+import re
 from typing import Any
 
 import httpx
@@ -12,12 +13,23 @@ REQUEST_ID_MAX_LENGTH = 128
 
 # 2026-07-02 生产原文：HTTP 400 + {"code": 30877, "message": "...balance is not enough..."}.
 # 见 docs/solutions/integration-issues/engagelab-quota-exhaustion-cascade.md。
-# 不把其余 308xx 推断成额度或收件人无效。
+# 30877 本身不是纯余额码（单封拒发也可能返回 30877），必须同时命中已核实的余额短语才熔断整域。
 VERIFIED_QUOTA_CODE = 30877
 VERIFIED_QUOTA_PHRASES = (
     "balance is not enough",
     "recharge soon",
     "余额不足",
+)
+
+# 仅锚定 EngageLab 已知嵌套结构，如 "mail failed to send. 552 {'code':-7,'message':'...'}"；
+# 提取定型整数元信息，匹配不到返回 None，绝不落原始正文或 PII。
+_SMTP_STATUS_RE = re.compile(
+    r"\bmail failed to send\.\s*([45]\d{2})\b",
+    re.IGNORECASE | re.ASCII,
+)
+_PROVIDER_SUB_CODE_RE = re.compile(
+    r"\bmail failed to send\.\s*[45]\d{2}\s*\{\s*(['\"])code\1\s*:\s*(-?\d{1,6})(?=\s*[,}])",
+    re.IGNORECASE | re.ASCII,
 )
 
 # 官方错误示例，属于请求参数，不是收件人无效，也不能当额度熔断。
@@ -31,6 +43,25 @@ RECIPIENT_POLICY_CODES: frozenset[int] = frozenset()
 RATE_LIMIT_PHRASES = ("rate limit", "too many requests")
 
 
+def _extract_smtp_status(detail: str | None) -> int | None:
+    if not detail:
+        return None
+    match = _SMTP_STATUS_RE.search(detail)
+    if not match:
+        return None
+    value = int(match.group(1))
+    return value if 400 <= value <= 599 else None
+
+
+def _extract_provider_sub_code(detail: str | None) -> int | None:
+    if not detail:
+        return None
+    match = _PROVIDER_SUB_CODE_RE.search(detail)
+    if not match:
+        return None
+    return int(match.group(2))
+
+
 class EngageLabSendError(Exception):
     def __init__(
         self,
@@ -42,6 +73,8 @@ class EngageLabSendError(Exception):
         retry_after: str | None = None,
         outcome: str = "rejected",
         detail: str | None = None,
+        smtp_status: int | None = None,
+        provider_sub_code: int | None = None,
     ) -> None:
         self.http_status = http_status if http_status is not None else status_code
         self.status_code = self.http_status
@@ -49,6 +82,14 @@ class EngageLabSendError(Exception):
         self.retry_after = retry_after
         self.outcome = outcome
         self.detail = message if detail is None else detail
+        self.smtp_status = (
+            smtp_status if smtp_status is not None else _extract_smtp_status(self.detail)
+        )
+        self.provider_sub_code = (
+            provider_sub_code
+            if provider_sub_code is not None
+            else _extract_provider_sub_code(self.detail)
+        )
         super().__init__(self.safe_text())
 
     def safe_text(self) -> str:
@@ -64,6 +105,7 @@ def classify_send_error(exc: EngageLabSendError) -> dict[str, Any]:
             decision="isolate",
             is_permanent=False,
             error_category=None,
+            match_rule="outcome_uncertain",
             exc=exc,
         )
 
@@ -72,15 +114,26 @@ def classify_send_error(exc: EngageLabSendError) -> dict[str, Any]:
     is_client_error = status_code is not None and 400 <= status_code < 500
     detail = (exc.detail or "").casefold()
 
-    if code == VERIFIED_QUOTA_CODE or (
-        is_client_error and any(phrase.casefold() in detail for phrase in VERIFIED_QUOTA_PHRASES)
-    ):
+    if status_code == 429:
+        return _decision(
+            error_type="rate_limit",
+            error_class="rate_limit",
+            decision="retry",
+            is_permanent=False,
+            error_category=None,
+            match_rule="http_429",
+            exc=exc,
+        )
+    if is_client_error and any(phrase.casefold() in detail for phrase in VERIFIED_QUOTA_PHRASES):
         return _decision(
             error_type="quota",
             error_class="quota",
             decision="defer_quota",
             is_permanent=False,
             error_category="quota",
+            match_rule=(
+                "code_30877_balance_phrase" if code == VERIFIED_QUOTA_CODE else "balance_phrase"
+            ),
             exc=exc,
         )
     if code in RECIPIENT_PERMANENT_CODES:
@@ -90,6 +143,7 @@ def classify_send_error(exc: EngageLabSendError) -> dict[str, Any]:
             decision="stop_enrollment",
             is_permanent=True,
             error_category="invalid",
+            match_rule="recipient_permanent_code",
             exc=exc,
         )
     if code in RECIPIENT_POLICY_CODES:
@@ -99,17 +153,17 @@ def classify_send_error(exc: EngageLabSendError) -> dict[str, Any]:
             decision="stop_enrollment",
             is_permanent=True,
             error_category="policy",
+            match_rule="recipient_policy_code",
             exc=exc,
         )
-    if status_code == 429 or (
-        is_client_error and any(phrase in detail for phrase in RATE_LIMIT_PHRASES)
-    ):
+    if is_client_error and any(phrase in detail for phrase in RATE_LIMIT_PHRASES):
         return _decision(
             error_type="rate_limit",
             error_class="rate_limit",
             decision="retry",
             is_permanent=False,
             error_category=None,
+            match_rule="rate_limit_phrase",
             exc=exc,
         )
     if code in REQUEST_PARAMETER_CODES:
@@ -119,6 +173,7 @@ def classify_send_error(exc: EngageLabSendError) -> dict[str, Any]:
             decision="retry",
             is_permanent=False,
             error_category=None,
+            match_rule="request_parameter_code",
             exc=exc,
         )
     if status_code in {401, 403}:
@@ -128,6 +183,17 @@ def classify_send_error(exc: EngageLabSendError) -> dict[str, Any]:
             decision="retry",
             is_permanent=False,
             error_category=None,
+            match_rule="http_auth",
+            exc=exc,
+        )
+    if code == VERIFIED_QUOTA_CODE:
+        return _decision(
+            error_type="temporary",
+            error_class="unknown",
+            decision="retry",
+            is_permanent=False,
+            error_category=None,
+            match_rule="code_30877_non_quota",
             exc=exc,
         )
     return _decision(
@@ -136,6 +202,7 @@ def classify_send_error(exc: EngageLabSendError) -> dict[str, Any]:
         decision="retry",
         is_permanent=False,
         error_category=None,
+        match_rule="fallback_temporary",
         exc=exc,
     )
 
@@ -147,6 +214,7 @@ def _decision(
     decision: str,
     is_permanent: bool,
     error_category: str | None,
+    match_rule: str,
     exc: EngageLabSendError,
 ) -> dict[str, Any]:
     return {
@@ -157,6 +225,9 @@ def _decision(
         "decision": decision,
         "provider_code": exc.provider_code,
         "http_status": exc.http_status,
+        "smtp_status": exc.smtp_status,
+        "provider_sub_code": exc.provider_sub_code,
+        "match_rule": match_rule,
         "retry_after": _safe_retry_after(exc.retry_after),
     }
 
